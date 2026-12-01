@@ -22,11 +22,11 @@ jobs:
           script: |
             const run_id = 46547196992
             const { data } = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id})
-            core.setOutput('available', data.artifacts.some(a => a.name === 'native-lib-linux' && !a.expired))
+            core.setOutput('available', data.artifacts.some(a => a.name === 'native-lib-spark-4.1.3-jdk17' && !a.expired))
       - uses: actions/download-artifact@v8
         if: steps.library.outputs.available == 'true'
         with:
-          name: native-lib-linux
+          name: native-lib-spark-4.1.3-jdk17
           path: native/target/release
           github-token: ${{ github.token }}
           run-id: 46547196992

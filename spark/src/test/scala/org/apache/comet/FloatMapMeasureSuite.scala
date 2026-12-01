@@ -323,10 +323,11 @@ class FloatMapMeasureSuite extends CometTestBase {
           s"FLOAT_MAP_WIDE rows=$wideRows literal_bytes=$wideValueBytes" +
             s" expanded_logical_bytes_per_full_batch=${wideBatchRows.toLong * wideValueBytes}" +
             s" expanded_logical_bytes_per_query=${wideRows * wideValueBytes}")
+        val entries = s"array(named_struct('k', k, 'v', $discarded), " +
+          "named_struct('k', k, 'v', winner))"
         for ((expr, args) <- Seq(
             "map_from_arrays" -> s"array(k, k), array($discarded, winner)",
-            "map_from_entries" -> s"array(named_struct('k', k, 'v', $discarded), " +
-              "named_struct('k', k, 'v', winner))")) {
+            "map_from_entries" -> entries)) {
           measure(
             Scenario(
               "discard_wide",
