@@ -1,0 +1,71 @@
+name: Measure string to decimal casts
+on:
+  push:
+    branches: [bench/7716-decimal]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_BENCH_DEBUG: 0
+      CARGO_PROFILE_BENCH_LTO: "false"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: 16
+      CARGO_TARGET_DIR: /tmp/comet-bench
+      CRITERION_HOME: /tmp/estimates
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare
+        run: |
+          rustup update stable --no-self-update
+          rustc -Vv
+          lscpu
+          which protoc || (sudo apt-get update && sudo apt-get install -y protobuf-compiler)
+      - name: Build benchmark binaries
+        working-directory: native
+        run: |
+          build() {
+            git checkout --detach "$2"
+            git rev-parse HEAD
+            cargo bench --no-run --locked -p datafusion-comet-spark-expr --bench cast_from_string --message-format=json > /tmp/artifacts
+            cp "$(jq -r 'select(.target.name=="cast_from_string" and .executable != null) | .executable' /tmp/artifacts)" /tmp/"$1"
+          }
+          git fetch --depth=1 origin c7a048060061de41574a6e470f6b60d2dc54ba5f
+          build baseline FETCH_HEAD
+          git fetch --depth=1 origin 61d3e7bf01d90c8931674c13232710ff0df45e65
+          build previous FETCH_HEAD
+          git fetch --depth=1 origin sunchao/fix-string-decimal-rounding-7581
+          test "$(git rev-parse FETCH_HEAD)" != "$(git rev-parse HEAD)"
+          build revised FETCH_HEAD
+          sha256sum /tmp/{baseline,previous,revised}
+      - name: Compare all decimal groups
+        working-directory: native
+        run: |
+          python3 -u <<'PY'
+          from pathlib import Path
+          from itertools import permutations
+          from statistics import median
+          import subprocess, json, os
+          names = ['baseline', 'previous', 'revised']
+          cpu = str(max(os.sched_getaffinity(0)))
+          results = {}
+          for i, order in enumerate(permutations(names)):
+            for name in order:
+              tag = name + str(i)
+              print(tag)
+              subprocess.run(['taskset','-c',cpu,'/tmp/'+name,'--bench','^cast_string_to_decimal','--warm-up-time','0.5','--measurement-time','1.5','--sample-size','50','--nresamples','5000','--noplot','--save-baseline',tag],check=True)
+              entries = list(Path('/tmp/estimates').glob('**/'+tag+'/estimates.json'))
+              assert len(entries) == 9, entries
+              for e in entries:
+                data = json.loads(e.read_text())
+                key = json.loads(e.with_name('benchmark.json').read_text())['full_id']
+                result = (data['slope'] or data['mean'])['point_estimate']/1000
+                results.setdefault(key,{}).setdefault(name,[]).append(result)
+          for key, times in sorted(results.items()):
+            print(key, json.dumps(times))
+            print('MEDIANS', key, *(round(median(times[n]), 2) for n in names))
+          PY
