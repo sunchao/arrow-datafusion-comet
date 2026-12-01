@@ -1,0 +1,52 @@
+name: Floating-point map measurements
+on:
+  push:
+    tags: ['measure-7722-*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-builder
+      - uses: actions/github-script@v9
+        id: library
+        with:
+          script: |
+            const run_id = 46547196992
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id})
+            core.setOutput('available', data.artifacts.some(a => a.name === 'native-lib-linux' && !a.expired))
+      - uses: actions/download-artifact@v8
+        if: steps.library.outputs.available == 'true'
+        with:
+          name: native-lib-linux
+          path: native/target/release
+          github-token: ${{ github.token }}
+          run-id: 46547196992
+      - name: Build PR head library (CI profile)
+        if: steps.library.outputs.available != 'true'
+        env:
+          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+        run: |
+          cd native
+          cargo build --profile ci
+          mkdir -p target/release
+          mv target/ci/libcomet.so target/release/
+      - name: Record native artifact and runner
+        run: |
+          sha256sum native/target/release/libcomet.so
+          lscpu | head -18
+      - name: Compare identical projections
+        uses: ./.github/actions/java-test
+        with:
+          artifact_name: float-map
+          suites: org.apache.comet.FloatMapMeasureSuite
+          maven_opts: -Pspark-4.1
+          skip-native-build: true

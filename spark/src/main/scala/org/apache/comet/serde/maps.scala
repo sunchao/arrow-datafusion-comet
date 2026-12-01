@@ -214,7 +214,10 @@ private object MapBuilderKeySupport {
 
   def keySupport(keyType: DataType, expr: Expression): SupportLevel = {
     if (isFloatingPoint(keyType)) {
-      if (expr.children.forall(safeInput)) Compatible()
+      if (java.lang.Boolean.getBoolean("comet.map.bench.dispatch")) {
+        Unsupported(Some("Benchmark JVM dispatch"))
+      } else if (System.getProperty("comet.map.bench.dispatch") == "false") Compatible()
+      else if (expr.children.forall(safeInput)) Compatible()
       else Incompatible(Some(computedInputReason))
     } else if (SupportLevel.containsType(keyType, classOf[FloatType], classOf[DoubleType])) {
       Incompatible(Some(nestedFloatingPointReason))
