@@ -1,0 +1,95 @@
+name: Compare wide decimal arithmetic for Comet 7811
+on:
+  push:
+    tags: [measure-7811-wide-decimal-1]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BEFORE: af8a150f28f9bfb00319266bea7e7d2d503737e1
+      AFTER: 092eb7f5db4dabd4e5d8d18703174370d5446ed2
+      CARGO_TARGET_DIR: /tmp/build-wide
+      CRITERION_HOME: /tmp/wide-results
+      CARGO_NET_RETRY: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record runner and toolchain
+        run: |
+          df -h / /mnt
+          # Leave room on this disposable runner for the default thin-LTO build with debug info.
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
+          rustup update stable --no-self-update
+          rustc -Vv
+          cargo -V
+          lscpu
+          which protoc || (sudo apt-get update && sudo apt-get install -y protobuf-compiler)
+          echo "LD_LIBRARY_PATH=$JAVA_HOME/lib/server:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          echo "CPU=$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')" >> "$GITHUB_ENV"
+          test "$(git rev-parse "$AFTER^")" = "$BEFORE"
+          git diff --exit-code "$BEFORE" "$AFTER" -- native/Cargo.lock native/Cargo.toml native/spark-expr/{Cargo.toml,benches/wide_decimal.rs}
+      - name: Build both commits with the repository bench profile
+        working-directory: native/spark-expr
+        run: |
+          for name in before after; do
+            ref=${name^^}
+            git checkout --detach "${!ref}"
+            git rev-parse HEAD
+            cargo bench --locked --bench wide_decimal --no-run --message-format=json-render-diagnostics > /tmp/build.json
+            exe=$(jq -r 'select(.target.name == "wide_decimal" and .executable != null) | .executable' /tmp/build.json | tail -1)
+            cp "$exe" "/tmp/$name"
+            sha256sum "/tmp/$name"
+            df -h /tmp
+          done
+      - name: Run six paired comparisons, alternating which binary runs first
+        working-directory: native/spark-expr
+        run: |
+          echo "Pinned CPU $CPU"
+          for pair in 1 2 3 4 5 6; do
+            order="before after"
+            if (( pair % 2 == 0 )); then order="after before"; fi
+            for name in $order; do
+              echo "::group::Pair $pair $name"
+              # Cargo runs this exact Criterion executable with --bench. Reuse it so
+              # switching commits never rebuilds code or heats up the CPU between samples.
+              taskset -c "$CPU" "/tmp/$name" --bench --noplot --save-baseline "$name-$pair"
+              echo "::endgroup::"
+            done
+            python3 - "$pair" <<'PY'
+          import json, os, statistics as stats, sys
+          from pathlib import Path
+          root = Path(os.environ["CRITERION_HOME"])
+          n = int(sys.argv[1])
+          def estimates(label):
+              out = {}
+              for path in root.glob("**/" + label + "/estimates.json"):
+                  key = json.loads(path.with_name("benchmark.json").read_text())["full_id"]
+                  est = json.loads(path.read_text())
+                  out[key] = (est["slope"] or est["mean"])["point_estimate"] / 1000
+              assert len(out) == 16, (label, sorted(out))
+              return out
+          pairs = [(estimates("before-" + str(i)), estimates("after-" + str(i))) for i in range(1, n + 1)]
+          lines = [f"### {n} completed pairs, microseconds per 8192 rows", "", "| Case | Before | After | Median paired change | Individual changes |", "|---|---:|---:|---:|---|"]
+          for k in sorted(pairs[0][0]):
+              a, b = zip(*[(x[k], y[k]) for x,y in pairs])
+              ds = [(y/x-1)*100 for x,y in zip(a,b)]
+              detail = ", ".join(f"{d:+.2f}%" for d in ds)
+              lines.append(f"| {k} | {stats.median(a):.3f} | {stats.median(b):.3f} | {stats.median(ds):+.2f}% | {detail} |")
+              print("ESTIMATES", k, a, b)
+          print("\n".join(lines))
+          if n == 6:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print("\n".join(lines), file=summary)
+          PY
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: wide-decimal-criterion
+          path: /tmp/wide-results
+          if-no-files-found: warn
