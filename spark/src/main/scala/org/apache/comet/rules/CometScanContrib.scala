@@ -23,6 +23,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -42,7 +43,7 @@ import org.apache.comet.serde.CometOperatorSerde
  *   - an implementation of this trait (e.g. `contrib/delta/.../DeltaScanRuleContrib`), and
  *   - a `META-INF/services/org.apache.comet.rules.CometScanContrib` resource naming it.
  *
- * Both hooks default to `None` so a contrib overrides only the scan kind(s) it handles.
+ * Hooks default to `None` so a contrib overrides only the ones it needs.
  *
  * ==Ownership contract==
  *
@@ -60,6 +61,9 @@ import org.apache.comet.serde.CometOperatorSerde
  * and letting Comet's built-in handling attempt a format it does not understand.
  */
 trait CometScanContrib {
+
+  /** Refine this contrib's scans once AQE has chosen the stage's operators and transitions. */
+  def postColumnarRule: Option[Rule[SparkPlan]] = None
 
   /**
    * V1 (`FileSourceScanExec`) hook. Return `Some(plan)` to claim the scan -- either a transformed
@@ -83,6 +87,12 @@ trait CometScanContrib {
 
 object CometScanContrib extends Logging {
 
+  // A query with no file scan must not initialize the registry. Its context class loader
+  // may predate the application adding the contrib jar. Publish the hooks on first scan.
+  @volatile private var activeRules: Seq[Rule[SparkPlan]] = Nil
+
+  private[comet] def postColumnarRules: Seq[Rule[SparkPlan]] = activeRules
+
   // Discovered contrib scan handlers, via the thread context ClassLoader (see
   // `ClassLoaders.contextOrDefault`): Comet usually sits on the driver's extraClassPath while a
   // contrib arrives through `--jars`, i.e. on a CHILD loader, so discovering from Comet's own
@@ -92,8 +102,21 @@ object CometScanContrib extends Logging {
   // taking down the planner. Default builds carry no service file, so this is empty and there is
   // no contrib surface at runtime. There are no built-in (in-core) contribs today; the format
   // built-ins (Parquet/Iceberg) keep their existing paths in CometScanRule.
-  private[comet] lazy val contribs: Seq[CometScanContrib] =
-    ContribServices.load(classOf[CometScanContrib], getClass.getClassLoader)
+  private[comet] lazy val contribs: Seq[CometScanContrib] = {
+    val handlers = ContribServices.load(classOf[CometScanContrib], getClass.getClassLoader)
+    activeRules = handlers.flatMap { handler =>
+      try handler.postColumnarRule
+      catch {
+        case NonFatal(e) =>
+          logWarning(s"Skipping the post-columnar rule for ${handler.getClass.getName}", e)
+          None
+        case e: LinkageError =>
+          logWarning(s"Cannot load the post-columnar rule for ${handler.getClass.getName}", e)
+          None
+      }
+    }
+    handlers
+  }
 
   /**
    * Discover implementations visible to `loader`. Split out from the `contribs` val so tests can

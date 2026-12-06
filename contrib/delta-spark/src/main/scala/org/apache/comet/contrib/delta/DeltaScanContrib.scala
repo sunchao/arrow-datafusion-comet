@@ -21,7 +21,8 @@ package org.apache.comet.contrib.delta
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.comet.CometDeltaNativeScanExec
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.comet.{CometDeltaNativeScanExec, PruneDeltaFiles}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 
@@ -40,6 +41,8 @@ import org.apache.comet.rules.CometScanContrib
  * converts later; mixing it in here would convert the node a second time).
  */
 class DeltaScanContrib extends CometScanContrib with Logging {
+
+  override def postColumnarRule: Option[Rule[SparkPlan]] = Some(PruneDeltaFiles)
 
   override def tryTransformV1(
       plan: SparkPlan,

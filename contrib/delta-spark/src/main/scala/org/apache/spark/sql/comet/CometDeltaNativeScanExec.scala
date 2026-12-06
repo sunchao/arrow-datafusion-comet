@@ -53,11 +53,19 @@ case class CometDeltaNativeScanExec(
     @transient relation: HadoopFsRelation,
     originalPlan: FileSourceScanExec,
     override val serializedPlanOpt: SerializedPlan,
-    sourceKey: String)
+    sourceKey: String,
+    filePruningFilter: Option[Expression])
     extends CometLeafExec
     with CometScanWithPlanData {
 
   override val nodeName: String = s"CometDeltaNativeScan $relation"
+
+  private[comet] def pruneByBroadcast(
+      keys: Seq[Attribute],
+      values: Int => Option[Seq[Literal]]): Option[CometDeltaNativeScanExec] =
+    DeltaBroadcastFilePruning.predicate(this, keys, values).map { filter =>
+      copy(filePruningFilter = Some(filter))
+    }
 
   override def sparkFallback(newChildren: Seq[SparkPlan]): SparkPlan = {
     // AQE rewrites DPP placeholders in runtimeFilters, not in originalPlan, so restore the scan
@@ -68,8 +76,8 @@ case class CometDeltaNativeScanExec(
     restoredScan
   }
 
-  // Derived from (originalPlan, runtimeFilters), never stored: any copy of this node
-  // automatically gets a helper consistent with ITS runtimeFilters, avoiding the #3510 class of
+  // Derived from (originalPlan, runtimeFilters, filePruningFilter), never stored: any copy of this
+  // node automatically gets a helper consistent with its filters, avoiding the #3510 class of
   // bug where a stored helper field desyncs from rewritten filters. Costs one extra file listing
   // per executed instance; correctness over the duplicate driver-side listing.
   //
@@ -82,8 +90,14 @@ case class CometDeltaNativeScanExec(
   // constructor -- neither file listing nor subquery resolution. If core's `metrics` ever touches
   // either, forcing `scanHelper` here would resurrect the AQE mid-planning crashes this invariant
   // prevents.
-  @transient private lazy val scanHelper: CometScanExec =
-    CometDeltaNativeScanExec.planningHelper(originalPlan, runtimeFilters)
+  @transient private lazy val scanHelper: CometScanExec = {
+    val helper = CometDeltaNativeScanExec.planningHelper(originalPlan, runtimeFilters)
+    filePruningFilter match {
+      case Some(filter) =>
+        helper.copy(relation = DeltaBroadcastFilePruning.forListing(helper.relation, filter))
+      case None => helper
+    }
+  }
 
   // NOT lazy val: while a DPP subquery is still an adaptive placeholder, or a partition filter
   // holds an unresolved scalar subquery, this returns a temporary value that must not be
@@ -236,7 +250,8 @@ case class CometDeltaNativeScanExec(
       relation,
       CometScanUtils.canonicalizeOriginalPlan(originalPlan),
       SerializedPlan(None),
-      "")
+      "",
+      filePruningFilter.map(QueryPlan.normalizeExpressions(_, output)))
   }
 
   override def stringArgs: Iterator[Any] = Iterator(output, runtimeFilters)
@@ -246,12 +261,18 @@ case class CometDeltaNativeScanExec(
       this.originalPlan == other.originalPlan &&
       this.serializedPlanOpt == other.serializedPlanOpt &&
       this.runtimeFilters == other.runtimeFilters &&
-      this.dataFilters == other.dataFilters
+      this.dataFilters == other.dataFilters &&
+      this.filePruningFilter == other.filePruningFilter
     case _ => false
   }
 
   override def hashCode(): Int =
-    java.util.Objects.hash(originalPlan, serializedPlanOpt, runtimeFilters, dataFilters)
+    java.util.Objects.hash(
+      originalPlan,
+      serializedPlanOpt,
+      runtimeFilters,
+      dataFilters,
+      filePruningFilter)
 
   private val driverMetricKeys =
     Set(
@@ -315,7 +336,8 @@ object CometDeltaNativeScanExec {
       scanExec.relation,
       scanExec,
       SerializedPlan(None),
-      DeltaSparkScanEnvelope.unpack(nativeOp).getDeltaCommon.getSourceKey)
+      DeltaSparkScanEnvelope.unpack(nativeOp).getDeltaCommon.getSourceKey,
+      None)
     scanExec.logicalLink.foreach(exec.setLogicalLink)
     exec
   }

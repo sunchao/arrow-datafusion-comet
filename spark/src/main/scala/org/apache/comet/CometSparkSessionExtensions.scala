@@ -34,7 +34,7 @@ import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf._
 import org.apache.comet.iceberg.IcebergWriteStrategy
-import org.apache.comet.rules.{CometCoalesceShufflePartitions, CometPlanAdaptiveDynamicPruningFilters, CometReuseSubquery, CometRule}
+import org.apache.comet.rules.{CometCoalesceShufflePartitions, CometPlanAdaptiveDynamicPruningFilters, CometReuseSubquery, CometRule, CometScanContrib}
 import org.apache.comet.shims.ShimCometSparkSessionExtensions
 
 /**
@@ -114,7 +114,10 @@ class CometSparkSessionExtensions
 
     override def postColumnarTransitions: Rule[SparkPlan] = {
       val rules = CometRule.postColumnarRules(session)
-      plan => rules.foldLeft(plan) { case (p, rule) => rule(p) }
+      plan =>
+        (rules ++ CometScanContrib.postColumnarRules).foldLeft(plan) { case (p, rule) =>
+          rule(p)
+        }
     }
   }
 }

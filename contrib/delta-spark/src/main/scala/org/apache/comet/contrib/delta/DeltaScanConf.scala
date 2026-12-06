@@ -50,6 +50,24 @@ object DeltaScanConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_DELTA_BROADCAST_FILE_PRUNING_ENABLED: ConfigEntry[Boolean] =
+    ConfigBuilder("spark.comet.scan.delta.broadcastFilePruning.enabled")
+      .category(CATEGORY)
+      .doc(
+        "Let Delta skip files using integer keys from a small Spark broadcast hash join " +
+          "that adaptive query execution has already materialized. This adds a Delta " +
+          "metadata query and can slow scans when file statistics overlap.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_DELTA_BROADCAST_FILE_PRUNING_MIN_FILES: ConfigEntry[Int] =
+    ConfigBuilder("spark.comet.scan.delta.broadcastFilePruning.minFiles")
+      .category(CATEGORY)
+      .doc("Minimum number of files in the prepared Delta scan before Comet tries broadcast file pruning.")
+      .intConf
+      .checkValue(_ > 0, "The minimum file count must be positive")
+      .createWithDefault(512)
+
   val COMET_DELTA_MAX_DELETED_ROWS_PER_FILE: ConfigEntry[Long] =
     ConfigBuilder("spark.comet.scan.delta.dv.maxDeletedRowsPerFile")
       .category(CATEGORY)
@@ -70,7 +88,11 @@ object DeltaScanConf {
    * registers the entries -- see `CometConfigProvider`.
    */
   def all: Seq[ConfigEntry[_]] =
-    Seq(COMET_DELTA_MAX_DELETED_ROWS_PER_FILE, COMET_DELTA_NATIVE_ENABLED)
+    Seq(
+      COMET_DELTA_BROADCAST_FILE_PRUNING_ENABLED,
+      COMET_DELTA_BROADCAST_FILE_PRUNING_MIN_FILES,
+      COMET_DELTA_MAX_DELETED_ROWS_PER_FILE,
+      COMET_DELTA_NATIVE_ENABLED)
 
   def scanEnabled: Boolean = COMET_DELTA_NATIVE_ENABLED.get()
 }
