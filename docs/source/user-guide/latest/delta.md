@@ -59,11 +59,11 @@ read them through Spark.
 
 On Spark 4.0 and 4.1, set
 `spark.comet.scan.delta.broadcastFilePruning.enabled=true` to let Delta use
-keys from a Spark broadcast hash join when it selects files. This requires
+keys from a Spark or Comet broadcast hash join when it selects files. This requires
 adaptive query execution and the native Delta scan.
 
 For example, suppose `sales` is partitioned by region and each file covers a
-narrow range of products. A lookup joins on both region and product. If Spark
+narrow range of products. A lookup joins on both region and product. If the join
 has already built the lookup and it contains only products 7 and 900, Delta
 can skip a file covering products 100 through 200, even in a matching region.
 Comet supplies separate equalities for the two products so Delta can skip
@@ -71,11 +71,19 @@ files between them. The join still checks both keys and preserves duplicate
 matches. The extra predicate applies only to file selection.
 
 The optimization currently handles inner joins with integer keys, exactly
-one of which is a data column. It reads an existing Spark broadcast with at
-most 512 build rows, 128 MiB of estimated hash table size, and 32 distinct
-data keys. It leaves Comet broadcast joins unchanged. Comet also skips this
-optimization for unsupported probe expressions, such as a cast that could
-raise an error on a row the join would discard.
+one of which is a data column. Both paths accept at most 512 build rows
+and 32 distinct data keys. For a Spark broadcast, Comet reads the existing
+hash table if its estimated size is at most 128 MiB. For a Comet broadcast,
+the driver opens the existing Arrow streams and extracts the key column.
+It limits compressed input to 4 MiB, total decompressed input to 8 MiB and
+the Arrow reader's buffer allocation to 8 MiB. These are separate limits.
+If Comet cannot read every key, it keeps the original file selection.
+
+Comet also skips this optimization for unsupported probe expressions,
+such as a cast that could raise an error on a row the join would discard.
+A Comet join evaluates its build keys in each task. When those keys are
+computed expressions, Comet keeps the scan because removing every task
+could hide an error in a build key.
 
 Delta runs another metadata query on the same snapshot. This can add time
 when many files cover the same range or lack usable statistics. Compare
@@ -88,7 +96,7 @@ guarded by DeltaScanContribSuite, which checks every DeltaScanConf entry's key, 
 <!-- prettier-ignore-start -->
 | Config | Description | Default Value |
 |--------|-------------|---------------|
-| `spark.comet.scan.delta.broadcastFilePruning.enabled` | Let Delta skip files using integer keys from a small Spark broadcast hash join that adaptive query execution has already materialized. This adds a Delta metadata query and can slow scans when file statistics overlap. | false |
+| `spark.comet.scan.delta.broadcastFilePruning.enabled` | Let Delta skip files using integer keys from a small Spark or Comet broadcast hash join that adaptive query execution has already materialized. This adds a Delta metadata query and can slow scans when file statistics overlap. | false |
 | `spark.comet.scan.delta.broadcastFilePruning.minFiles` | Minimum number of files in the prepared Delta scan before Comet tries broadcast file pruning. | 512 |
 | `spark.comet.scan.delta.dv.maxDeletedRowsPerFile` | Upper bound on a single file's deletion-vector cardinality (deleted row count) the native Delta scan will claim. Applying a deletion vector expands it into per-row selectors that are held in memory. This bound caps one file's selectors, not what a task holds: the selectors for every file in a partition stay held until the task finishes. The bound is a deliberately pessimistic planning-time proxy for that memory (deletion vector cardinality, not the exact selector count), so a large but contiguous deletion is declined the same as a large alternating one. Scans whose deletion vectors exceed this bound for any file fall back to Spark's reader. | 1000000 |
 | `spark.comet.scan.delta.enabled` | Whether to enable native Delta table scans. When enabled, DSv1 Delta table reads planned by delta-spark are executed through Comet's native Parquet scan, inheriting row-group pruning, page-index pruning, and filter pushdown, with deletion vectors applied inside the scan. Experimental: defaults to false, so adding the contrib jar does not by itself change how any query is read. | false |

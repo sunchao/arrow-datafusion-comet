@@ -29,7 +29,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.{broadcast, Partition, SparkContext, SparkException, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, BroadcastPartitioning, Partitioning}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffledBatchRDD
@@ -104,6 +104,18 @@ case class CometBroadcastExchangeExec(
   @transient
   override lazy val completionFuture: scala.concurrent.Future[broadcast.Broadcast[Any]] =
     promise.future
+
+  // A reused exchange can have its SQL metrics reset. Publish the original sizes with the
+  // promise so the driver can check them before broadcast.value deserializes any chunks.
+  @transient private var publishedSize = (0L, 0L)
+
+  private[comet] def integralKeys(column: Int): Option[Seq[Literal]] =
+    completionFuture.value.flatMap(_.toOption).flatMap { handle =>
+      val (rows, bytes) = publishedSize
+      CometBroadcastKeys.read(rows, bytes, column, output(column).dataType) {
+        handle.value.asInstanceOf[CometBroadcastValue].chunks
+      }
+    }
 
   @transient
   private val timeout: Long = conf.broadcastTimeout
@@ -190,6 +202,7 @@ case class CometBroadcastExchangeExec(
         longMetric("broadcastTime") += NANOSECONDS.toMillis(System.nanoTime() - beforeBroadcast)
         val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
         SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics.values.toSeq)
+        publishedSize = (numRows, dataSize)
         promise.trySuccess(broadcasted)
         broadcasted
       } catch {

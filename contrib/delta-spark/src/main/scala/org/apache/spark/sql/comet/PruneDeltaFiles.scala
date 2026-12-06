@@ -22,7 +22,7 @@ package org.apache.spark.sql.comet
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.BuildLeft
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildSide}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{ColumnarToRowExec, DeltaBroadcastKeys, FilterExec, InSubqueryExec, ProjectExec, SparkPlan}
@@ -39,27 +39,59 @@ object PruneDeltaFiles extends Rule[SparkPlan] {
       !isSpark40Plus || !conf.adaptiveExecutionEnabled) {
       return plan
     }
-    plan.transformUp {
+    rewrite(plan)
+  }
+
+  private def rewrite(plan: SparkPlan): SparkPlan = {
+    // The native Cartesian product was admitted because each input had one partition.
+    // Removing the last file under either child would invalidate that decision.
+    plan match {
+      case _: CometCartesianProductExec => return plan
+      // Comet evaluates build keys inside each join task. Pruning the last probe split
+      // can hide an error in any such key, including one in an enclosing broadcast join.
+      case j: CometBroadcastHashJoinExec
+          if !j.leftKeys.forall(_.isInstanceOf[Attribute]) ||
+            !j.rightKeys.forall(_.isInstanceOf[Attribute]) =>
+        return plan
+      case _ =>
+    }
+    plan.mapChildren(rewrite) match {
       case join: BroadcastHashJoinExec if join.joinType == Inner && join.condition.isEmpty =>
-        try {
-          prune(join).getOrElse(join)
-        } catch {
-          case NonFatal(e) =>
-            logDebug("Keeping the original Delta scan because broadcast keys were unavailable", e)
-            join
-        }
+        prune(
+          join,
+          join.buildSide,
+          join.leftKeys,
+          join.rightKeys,
+          DeltaBroadcastKeys.extract(join, _))
+      case join: CometBroadcastHashJoinExec if join.joinType == Inner && join.condition.isEmpty =>
+        prune(
+          join,
+          join.buildSide,
+          join.leftKeys,
+          join.rightKeys,
+          DeltaNativeBroadcastKeys.extract(join, _))
+      case other => other
     }
   }
 
-  private def prune(join: BroadcastHashJoinExec): Option[SparkPlan] = {
-    val buildLeft = join.buildSide == BuildLeft
-    val keys = if (buildLeft) join.rightKeys else join.leftKeys
+  private def prune(
+      join: SparkPlan,
+      buildSide: BuildSide,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      values: Int => Option[Seq[Literal]]): SparkPlan = {
+    val (probe, keys) = if (buildSide == BuildLeft) (1, rightKeys) else (0, leftKeys)
     val attrs = keys.collect { case a: Attribute if a.dataType.isInstanceOf[IntegralType] => a }
-    if (attrs.size < 2 || attrs.size != keys.size) return None
+    if (attrs.size < 2 || attrs.size != keys.size) return join
 
-    val probe = if (buildLeft) join.right else join.left
-    rewriteProbe(probe, attrs, join).map { pruned =>
-      join.withNewChildren(if (buildLeft) Seq(join.left, pruned) else Seq(pruned, join.right))
+    try {
+      rewriteProbe(join.children(probe), attrs, values)
+        .map(pruned => join.withNewChildren(join.children.updated(probe, pruned)))
+        .getOrElse(join)
+    } catch {
+      case NonFatal(e) =>
+        logDebug("Keeping the original Delta scan because broadcast keys were unavailable", e)
+        join
     }
   }
 
@@ -68,9 +100,9 @@ object PruneDeltaFiles extends Rule[SparkPlan] {
   private def rewriteProbe(
       plan: SparkPlan,
       keys: Seq[Attribute],
-      join: BroadcastHashJoinExec): Option[SparkPlan] = {
+      values: Int => Option[Seq[Literal]]): Option[SparkPlan] = {
     def descend(mapped: Seq[Attribute]): Option[SparkPlan] =
-      rewriteProbe(plan.children.head, mapped, join).map(child =>
+      rewriteProbe(plan.children.head, mapped, values).map(child =>
         plan.withNewChildren(Seq(child)))
 
     def project(columns: Seq[NamedExpression]): Option[SparkPlan] = {
@@ -88,7 +120,7 @@ object PruneDeltaFiles extends Rule[SparkPlan] {
       case scan: CometDeltaNativeScanExec
           if scan.dataFilters.forall(safe) && scan.runtimeFilters.forall(safePartitionFilter) &&
             scan.requiredSchema.forall(f => safeRead(f.dataType)) =>
-        scan.pruneByBroadcast(keys, ordinal => DeltaBroadcastKeys.extract(join, ordinal))
+        scan.pruneByBroadcast(keys, values)
       case _: ColumnarToRowExec | _: CometColumnarToRowExec => descend(keys)
       case f: FilterExec if safe(f.condition) => descend(keys)
       case f: CometFilterExec if safe(f.condition) => descend(keys)

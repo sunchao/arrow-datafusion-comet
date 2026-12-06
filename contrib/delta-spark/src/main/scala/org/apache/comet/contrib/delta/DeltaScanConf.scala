@@ -54,7 +54,7 @@ object DeltaScanConf {
     ConfigBuilder("spark.comet.scan.delta.broadcastFilePruning.enabled")
       .category(CATEGORY)
       .doc(
-        "Let Delta skip files using integer keys from a small Spark broadcast hash join " +
+        "Let Delta skip files using integer keys from a small Spark or Comet broadcast hash join " +
           "that adaptive query execution has already materialized. This adds a Delta " +
           "metadata query and can slow scans when file statistics overlap.")
       .booleanConf

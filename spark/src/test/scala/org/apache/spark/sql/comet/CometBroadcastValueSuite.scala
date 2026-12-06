@@ -37,8 +37,10 @@ import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
 import org.apache.spark.sql.CometTestBase
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.BroadcastBlockId
 import org.apache.spark.util.io.ChunkedByteBuffer
@@ -53,6 +55,36 @@ class CometBroadcastValueSuite extends CometTestBase {
 
   /** Frees a decode as soon as no task holds it. */
   private val NoRetention = Retention(0)
+
+  test("driver key extraction requires every stream and releases its Arrow buffers") {
+    val first = broadcastValue(Seq((-7, "a"), (null, null)))
+    val last = broadcastValue(Seq((-7, "b"), (42, "c")))
+    val dictionary = dictionaryBroadcastValue(Seq("a"))
+    val before = CometArrowAllocator.getAllocatedMemory
+    def read(n: Long, streams: Array[ChunkedByteBuffer]): Option[Seq[Literal]] =
+      CometBroadcastKeys.read(n, streams.map(_.size).sum, 0, IntegerType)(streams)
+
+    assert(read(4, first ++ last).contains(Seq(Literal(-7), Literal(42))))
+    assert(read(4, first).isEmpty)
+    assert(read(2, first ++ last).isEmpty)
+    assert(read(3, first ++ dictionary).isEmpty)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("driver key extraction checks original sizes before access and caps total decoded IPC") {
+    def unexpected: Array[ChunkedByteBuffer] = fail("read an oversized broadcast")
+    assert(CometBroadcastKeys.read(513, 1, 0, IntegerType)(unexpected).isEmpty)
+    assert(CometBroadcastKeys.read(1, 4L * 1024 * 1024 + 1, 0, IntegerType)(unexpected).isEmpty)
+
+    // Each stream fits on its own. Together they exceed 8 MiB after decompression.
+    val stream = broadcastValue(Seq((42, "x" * (3 * 1024 * 1024))))
+    val bytes = stream.map(_.size).sum
+    val before = CometArrowAllocator.getAllocatedMemory
+    assert(CometBroadcastKeys.read(1, bytes, 0, IntegerType)(stream).contains(Seq(Literal(42))))
+    val all = stream ++ stream ++ stream
+    assert(CometBroadcastKeys.read(3, 3 * bytes, 0, IntegerType)(all).isEmpty)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
 
   test("tasks that read a broadcast at the same time decode it once") {
     val value = broadcastValue(rows(1000))
